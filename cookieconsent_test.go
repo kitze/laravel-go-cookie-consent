@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -267,5 +268,99 @@ func TestLaravelConsentLifecycleMiddlewareEventsAndVersionBump(t *testing.T) {
 	defer eventsMu.Unlock()
 	if len(events) != 2 || !events[0].Decided || !events[0].Categories.Analytics || events[1].Decided {
 		t.Fatalf("expected 2 ConsentUpdated events (save + clear), got %+v", events)
+	}
+}
+
+func TestSecurityAuditRegressions(t *testing.T) {
+	t.Parallel()
+
+	// 1. GeoNever honors explicit opt-out cookie instead of silently reverting to defaults.
+	cfgNever := cookieconsent.DefaultConfig()
+	cfgNever.GeoMode = string(cookieconsent.GeoNever)
+	cfgNever.DefaultAnalytics = true
+	cfgNever.DefaultMarketing = true
+	cfgNever.SigningSecret = "test-secret"
+	svcNever, err := cookieconsent.NewService(cfgNever)
+	if err != nil {
+		t.Fatalf("NewService(GeoNever): %v", err)
+	}
+	// Undecided visitor gets configured defaults without banner.
+	stUndecided := svcNever.Evaluate(web.NewRequest(httptest.NewRequest(http.MethodGet, "/", nil)))
+	if stUndecided.Decided || stUndecided.BannerRequired || !stUndecided.AllowsMarketing() {
+		t.Fatalf("GeoNever undecided state = %+v, want defaults allowed", stUndecided)
+	}
+	// Explicit reject_all cookie is honored on subsequent Evaluate.
+	rejectCookie, err := svcNever.BuildCookie(nil, cookieconsent.NecessaryOnly(), 1_760_000_000)
+	if err != nil {
+		t.Fatalf("BuildCookie: %v", err)
+	}
+	reqRejected := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqRejected.AddCookie(rejectCookie)
+	stRejected := svcNever.Evaluate(web.NewRequest(reqRejected))
+	if !stRejected.Decided || stRejected.AllowsAnalytics() || stRejected.AllowsMarketing() {
+		t.Fatalf("GeoNever explicit rejection must be honored: %+v", stRejected)
+	}
+
+	// 2. RemovalCookie preserves Secure/HttpOnly/SameSite including __Secure- and __Host- prefixes.
+	cfgPrefixed := cookieconsent.DefaultConfig()
+	cfgPrefixed.CookieName = "__Secure-consent"
+	svcPrefixed, err := cookieconsent.NewService(cfgPrefixed)
+	if err != nil {
+		t.Fatalf("NewService(prefixed): %v", err)
+	}
+	rem := svcPrefixed.RemovalCookie()
+	if !rem.Secure || !rem.HttpOnly || rem.SameSite != http.SameSiteLaxMode || rem.Path != "/" {
+		t.Fatalf("prefixed RemovalCookie missing security flags: %+v", rem)
+	}
+	secTrue := true
+	cfgSec := cookieconsent.DefaultConfig()
+	cfgSec.CookieSecure = &secTrue
+	svcSec, err := cookieconsent.NewService(cfgSec)
+	if err != nil {
+		t.Fatalf("NewService(CookieSecure): %v", err)
+	}
+	if !svcSec.RemovalCookie().Secure {
+		t.Fatalf("RemovalCookie must honor CookieSecure=true")
+	}
+
+	// 3. Oversized payload rejected before allocating large decoded buffer.
+	if _, ok := cookieconsent.DecodeCookie(strings.Repeat("A", 100_000), ""); ok {
+		t.Fatalf("oversized unsigned cookie must be rejected")
+	}
+	if _, ok := cookieconsent.DecodeCookie(strings.Repeat("A", 100_000)+".sig", "secret"); ok {
+		t.Fatalf("oversized signed cookie must be rejected")
+	}
+
+	// 4. Nil request / nil body guards do not panic.
+	_ = svcNever.Evaluate(nil)
+	nilBodyReq := httptest.NewRequest(http.MethodPost, "/consent", nil)
+	nilBodyReq.Body = nil
+	if resp := svcNever.Update(web.NewRequest(nilBodyReq)); resp.Status != http.StatusUnprocessableEntity {
+		t.Fatalf("nil-body Update status = %d, want 422", resp.Status)
+	}
+
+	// 5. GeoEUOnly fails closed on unknown/reserved 2-letter codes (ZZ, EU, UK, QQ).
+	cfgEU := cookieconsent.DefaultConfig()
+	cfgEU.GeoMode = string(cookieconsent.GeoEUOnly)
+	svcEU, err := cookieconsent.NewService(cfgEU)
+	if err != nil {
+		t.Fatalf("NewService(eu_only): %v", err)
+	}
+	for _, code := range []string{"ZZ", "EU", "UK", "QQ", "XX", "T1"} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("CF-IPCountry", code)
+		st := svcEU.Evaluate(web.NewRequest(req))
+		if !st.BannerRequired || st.AllowsAnalytics() || st.AllowsMarketing() {
+			t.Fatalf("country code %q must fail closed in eu_only mode: %+v", code, st)
+		}
+	}
+	// Assigned non-EU country codes still pass without banner.
+	for _, code := range []string{"US", "JP", "XK"} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("CF-IPCountry", code)
+		st := svcEU.Evaluate(web.NewRequest(req))
+		if st.BannerRequired || !st.AllowsAnalytics() {
+			t.Fatalf("assigned non-EU country %q should allow in eu_only mode: %+v", code, st)
+		}
 	}
 }

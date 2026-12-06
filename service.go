@@ -80,19 +80,23 @@ func DecodeCookie(raw, signingSecret string) (StoredConsent, bool) {
 
 	secret := strings.TrimSpace(signingSecret)
 	encoded := trimmed
+	maxEncoded := base64.RawURLEncoding.EncodedLen(maxDecodedCookieBytes)
+	maxSigLen := base64.RawURLEncoding.EncodedLen(sha256.Size)
 	if secret != "" {
 		var sig string
 		var ok bool
 		encoded, sig, ok = strings.Cut(trimmed, ".")
-		if !ok || encoded == "" || sig == "" || strings.Contains(sig, ".") {
+		if !ok || encoded == "" || sig == "" || strings.Contains(sig, ".") || len(encoded) > maxEncoded || len(sig) > maxSigLen {
 			return StoredConsent{}, false
 		}
 		expected := signPayload(encoded, secret)
 		if subtle.ConstantTimeCompare([]byte(sig), []byte(expected)) != 1 {
 			return StoredConsent{}, false
 		}
-	} else if strings.Contains(trimmed, ".") {
-		return StoredConsent{}, false
+	} else {
+		if strings.Contains(trimmed, ".") || len(encoded) > maxEncoded {
+			return StoredConsent{}, false
+		}
 	}
 
 	decoded, err := base64.RawURLEncoding.DecodeString(encoded)
@@ -243,7 +247,7 @@ func (s *Service) Evaluate(r *web.Request) ConsentState {
 	gpcActive := cfg.HonorGPC && hasGPCSignal(r)
 	country := extractCountry(r, cfg.NormalizedCountryHeader())
 
-	if !cfg.Enabled || cfg.GeoModeParsed() == GeoNever {
+	if !cfg.Enabled {
 		cats := NecessaryOnly()
 		if !gpcActive {
 			cats = Categories{
@@ -265,25 +269,49 @@ func (s *Service) Evaluate(r *web.Request) ConsentState {
 		}
 	}
 
-	if rawCookie := r.CookieValue(cfg.NormalizedCookieName()); rawCookie != "" {
-		if stored, ok := DecodeCookie(rawCookie, cfg.SigningSecret); ok && stored.V == policyVersion {
-			ts := stored.TS
-			return ConsentState{
-				Decided:        true,
-				BannerRequired: false,
-				GPCActive:      gpcActive,
-				PolicyVersion:  policyVersion,
-				Categories: Categories{
-					Necessary:   true,
-					Analytics:   stored.A,
-					Marketing:   stored.M,
-					Preferences: stored.P,
-				},
-				DecidedAt:  &ts,
-				Endpoint:   endpoint,
-				PrivacyURL: privacyURL,
-				Country:    country,
+	if r != nil {
+		if rawCookie := r.CookieValue(cfg.NormalizedCookieName()); rawCookie != "" {
+			if stored, ok := DecodeCookie(rawCookie, cfg.SigningSecret); ok && stored.V == policyVersion {
+				ts := stored.TS
+				return ConsentState{
+					Decided:        true,
+					BannerRequired: false,
+					GPCActive:      gpcActive,
+					PolicyVersion:  policyVersion,
+					Categories: Categories{
+						Necessary:   true,
+						Analytics:   stored.A,
+						Marketing:   stored.M,
+						Preferences: stored.P,
+					},
+					DecidedAt:  &ts,
+					Endpoint:   endpoint,
+					PrivacyURL: privacyURL,
+					Country:    country,
+				}
 			}
+		}
+	}
+
+	if cfg.GeoModeParsed() == GeoNever {
+		cats := NecessaryOnly()
+		if !gpcActive {
+			cats = Categories{
+				Necessary:   true,
+				Analytics:   cfg.DefaultAnalytics,
+				Marketing:   cfg.DefaultMarketing,
+				Preferences: cfg.DefaultPreferences,
+			}
+		}
+		return ConsentState{
+			Decided:        false,
+			BannerRequired: false,
+			GPCActive:      gpcActive,
+			PolicyVersion:  policyVersion,
+			Categories:     cats,
+			Endpoint:       endpoint,
+			PrivacyURL:     privacyURL,
+			Country:        country,
 		}
 	}
 
@@ -346,20 +374,33 @@ func (s *Service) BuildCookie(r *web.Request, categories Categories, decidedAt i
 		return nil, err
 	}
 	lifetime := time.Duration(cfg.ClampedMaxAgeDays()) * 24 * time.Hour
-	c := cookie.New(cfg.NormalizedCookieName(), encoded, lifetime)
+	name := cfg.NormalizedCookieName()
+	c := cookie.New(name, encoded, lifetime)
 	c.Path = "/"
 	c.HttpOnly = true
 	c.SameSite = http.SameSiteLaxMode
-	c.Secure = s.isSecure(r, cfg)
+	c.Secure = s.isSecure(r, cfg) || hasSecureCookiePrefix(name)
 	return c, nil
 }
 
 // RemovalCookie constructs an expired cookie that clears the visitor's consent choice.
 func (s *Service) RemovalCookie() *http.Cookie {
+	return s.removalCookieFor(nil)
+}
+
+func (s *Service) removalCookieFor(r *web.Request) *http.Cookie {
 	cfg := s.Config()
-	c := cookie.Forget(cfg.NormalizedCookieName())
+	name := cfg.NormalizedCookieName()
+	c := cookie.Forget(name)
 	c.Path = "/"
+	c.HttpOnly = true
+	c.SameSite = http.SameSiteLaxMode
+	c.Secure = s.isSecure(r, cfg) || hasSecureCookiePrefix(name)
 	return c
+}
+
+func hasSecureCookiePrefix(name string) bool {
+	return strings.HasPrefix(name, "__Secure-") || strings.HasPrefix(name, "__Host-")
 }
 
 func (s *Service) isSecure(r *web.Request, cfg Config) bool {
@@ -415,6 +456,9 @@ func (s *Service) Show(r *web.Request) *web.Response {
 func (s *Service) Update(r *web.Request) *web.Response {
 	if !s.Config().Enabled {
 		return web.Abort(http.StatusNotFound)
+	}
+	if r.Body == nil {
+		return web.Invalid("preset", "Missing consent payload.")
 	}
 	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 8192))
 	if err != nil || len(strings.TrimSpace(string(rawBody))) == 0 {
@@ -497,7 +541,7 @@ func (s *Service) Destroy(r *web.Request) *web.Response {
 		UpdatedAt:     now,
 	})
 
-	removal := s.RemovalCookie()
+	removal := s.removalCookieFor(r)
 	if r.Header.Get("X-Inertia") != "" {
 		return web.Back().
 			WithCookie(removal).
@@ -516,15 +560,47 @@ func hasGPCSignal(r *web.Request) bool {
 	return val == "1" || strings.EqualFold(val, "true")
 }
 
+// assignedISO3166Alpha2 lists officially assigned ISO 3166-1 alpha-2 country codes plus XK (Kosovo).
+// Unknown, reserved, and user-assigned codes (e.g. XX, T1, ZZ, EU, UK) are intentionally excluded so
+// GeoEUOnly fails closed to requiring explicit opt-in.
+var assignedISO3166Alpha2 = map[string]struct{}{
+	"AD": {}, "AE": {}, "AF": {}, "AG": {}, "AI": {}, "AL": {}, "AM": {}, "AO": {}, "AQ": {}, "AR": {}, "AS": {}, "AT": {}, "AU": {}, "AW": {}, "AX": {}, "AZ": {},
+	"BA": {}, "BB": {}, "BD": {}, "BE": {}, "BF": {}, "BG": {}, "BH": {}, "BI": {}, "BJ": {}, "BL": {}, "BM": {}, "BN": {}, "BO": {}, "BQ": {}, "BR": {}, "BS": {}, "BT": {}, "BV": {}, "BW": {}, "BY": {}, "BZ": {},
+	"CA": {}, "CC": {}, "CD": {}, "CF": {}, "CG": {}, "CH": {}, "CI": {}, "CK": {}, "CL": {}, "CM": {}, "CN": {}, "CO": {}, "CR": {}, "CU": {}, "CV": {}, "CW": {}, "CX": {}, "CY": {}, "CZ": {},
+	"DE": {}, "DJ": {}, "DK": {}, "DM": {}, "DO": {}, "DZ": {},
+	"EC": {}, "EE": {}, "EG": {}, "EH": {}, "ER": {}, "ES": {}, "ET": {},
+	"FI": {}, "FJ": {}, "FK": {}, "FM": {}, "FO": {}, "FR": {},
+	"GA": {}, "GB": {}, "GD": {}, "GE": {}, "GF": {}, "GG": {}, "GH": {}, "GI": {}, "GL": {}, "GM": {}, "GN": {}, "GP": {}, "GQ": {}, "GR": {}, "GS": {}, "GT": {}, "GU": {}, "GW": {}, "GY": {},
+	"HK": {}, "HM": {}, "HN": {}, "HR": {}, "HT": {}, "HU": {},
+	"ID": {}, "IE": {}, "IL": {}, "IM": {}, "IN": {}, "IO": {}, "IQ": {}, "IR": {}, "IS": {}, "IT": {},
+	"JE": {}, "JM": {}, "JO": {}, "JP": {},
+	"KE": {}, "KG": {}, "KH": {}, "KI": {}, "KM": {}, "KN": {}, "KP": {}, "KR": {}, "KW": {}, "KY": {}, "KZ": {},
+	"LA": {}, "LB": {}, "LC": {}, "LI": {}, "LK": {}, "LR": {}, "LS": {}, "LT": {}, "LU": {}, "LV": {}, "LY": {},
+	"MA": {}, "MC": {}, "MD": {}, "ME": {}, "MF": {}, "MG": {}, "MH": {}, "MK": {}, "ML": {}, "MM": {}, "MN": {}, "MO": {}, "MP": {}, "MQ": {}, "MR": {}, "MS": {}, "MT": {}, "MU": {}, "MV": {}, "MW": {}, "MX": {}, "MY": {}, "MZ": {},
+	"NA": {}, "NC": {}, "NE": {}, "NF": {}, "NG": {}, "NI": {}, "NL": {}, "NO": {}, "NP": {}, "NR": {}, "NU": {}, "NZ": {},
+	"OM": {},
+	"PA": {}, "PE": {}, "PF": {}, "PG": {}, "PH": {}, "PK": {}, "PL": {}, "PM": {}, "PN": {}, "PR": {}, "PS": {}, "PT": {}, "PW": {}, "PY": {},
+	"QA": {},
+	"RE": {}, "RO": {}, "RS": {}, "RU": {}, "RW": {},
+	"SA": {}, "SB": {}, "SC": {}, "SD": {}, "SE": {}, "SG": {}, "SH": {}, "SI": {}, "SJ": {}, "SK": {}, "SL": {}, "SM": {}, "SN": {}, "SO": {}, "SR": {}, "SS": {}, "ST": {}, "SV": {}, "SX": {}, "SY": {}, "SZ": {},
+	"TC": {}, "TD": {}, "TF": {}, "TG": {}, "TH": {}, "TJ": {}, "TK": {}, "TL": {}, "TM": {}, "TN": {}, "TO": {}, "TR": {}, "TT": {}, "TV": {}, "TW": {}, "TZ": {},
+	"UA": {}, "UG": {}, "UM": {}, "US": {}, "UY": {}, "UZ": {},
+	"VA": {}, "VC": {}, "VE": {}, "VG": {}, "VI": {}, "VN": {}, "VU": {},
+	"WF": {}, "WS": {},
+	"XK": {},
+	"YE": {}, "YT": {},
+	"ZA": {}, "ZM": {}, "ZW": {},
+}
+
 func extractCountry(r *web.Request, headerName string) string {
 	if r == nil {
 		return ""
 	}
 	raw := strings.ToUpper(strings.TrimSpace(r.Header.Get(headerName)))
-	if len(raw) != 2 || raw == "XX" || raw == "T1" {
+	if len(raw) != 2 {
 		return ""
 	}
-	if raw[0] < 'A' || raw[0] > 'Z' || raw[1] < 'A' || raw[1] > 'Z' {
+	if _, ok := assignedISO3166Alpha2[raw]; !ok {
 		return ""
 	}
 	return raw
