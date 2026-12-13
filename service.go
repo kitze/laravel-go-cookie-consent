@@ -37,19 +37,20 @@ func WithConsent(ctx context.Context, state ConsentState) context.Context {
 // StateFromContext returns the ConsentState attached to ctx by Middleware, or NecessaryOnly if absent.
 func StateFromContext(ctx context.Context) (ConsentState, bool) {
 	state, ok := ctx.Value(consentCtxKey{}).(ConsentState)
-	return state, ok
+	if !ok {
+		return ConsentState{
+			Decided:        false,
+			BannerRequired: true,
+			Categories:     NecessaryOnly(),
+		}, false
+	}
+	return state, true
 }
 
 // ConsentFromContext returns the resolved Consent attached to ctx, defaulting fail-closed to NecessaryOnly.
 func ConsentFromContext(ctx context.Context) ConsentState {
-	if state, ok := StateFromContext(ctx); ok {
-		return state
-	}
-	return ConsentState{
-		Decided:        false,
-		BannerRequired: true,
-		Categories:     NecessaryOnly(),
-	}
+	state, _ := StateFromContext(ctx)
+	return state
 }
 
 // EncodeCookie serializes payload as compact URL-safe base64 JSON and, when signingSecret is non-empty,
@@ -208,6 +209,14 @@ func From(ctx context.Context) *Service {
 	return laravel.ServicesOf[*Service](ctx)
 }
 
+func cloneConfig(cfg Config) Config {
+	if cfg.CookieSecure != nil {
+		v := *cfg.CookieSecure
+		cfg.CookieSecure = &v
+	}
+	return cfg
+}
+
 func (s *Service) init(cfg Config) error {
 	if _, err := cfg.NormalizedPath(); err != nil {
 		return err
@@ -217,7 +226,7 @@ func (s *Service) init(cfg Config) error {
 		nowFn = time.Now
 	}
 	s.mu.Lock()
-	s.cfg = cfg
+	s.cfg = cloneConfig(cfg)
 	s.nowFn = nowFn
 	s.mu.Unlock()
 	return nil
@@ -227,7 +236,7 @@ func (s *Service) init(cfg Config) error {
 func (s *Service) Config() Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.cfg
+	return cloneConfig(s.cfg)
 }
 
 // Evaluate resolves the effective ConsentState for an incoming request:
@@ -447,9 +456,14 @@ type UpdateInput struct {
 
 // Show handles GET /consent, returning the visitor's resolved ConsentState as JSON.
 func (s *Service) Show(r *web.Request) *web.Response {
+	if !s.Config().Enabled {
+		return web.Abort(http.StatusNotFound)
+	}
 	state := s.Evaluate(r)
 	return web.JSON(state).WithHeader("Cache-Control", "private, no-store")
 }
+
+const maxConsentBodyBytes = 8192
 
 // Update handles POST /consent, validating input, writing the signed consent cookie,
 // dispatching ConsentUpdated, and responding with JSON or an Inertia redirect back.
@@ -460,11 +474,22 @@ func (s *Service) Update(r *web.Request) *web.Response {
 	if r.Body == nil {
 		return web.Invalid("preset", "Missing consent payload.")
 	}
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 8192))
-	if err != nil || len(strings.TrimSpace(string(rawBody))) == 0 {
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxConsentBodyBytes+1))
+	if err != nil {
+		return web.Invalid("preset", "Unable to read consent payload.")
+	}
+	if len(rawBody) > maxConsentBodyBytes {
+		return web.Abort(http.StatusRequestEntityTooLarge)
+	}
+	if len(strings.TrimSpace(string(rawBody))) == 0 {
 		return web.Invalid("preset", "Missing consent payload.")
 	}
-	var input UpdateInput
+	var input struct {
+		Preset      string `json:"preset"`
+		Analytics   *bool  `json:"analytics"`
+		Marketing   *bool  `json:"marketing"`
+		Preferences *bool  `json:"preferences"`
+	}
 	if err := json.Unmarshal(rawBody, &input); err != nil {
 		return web.Invalid("preset", "Invalid JSON consent payload.")
 	}
@@ -472,11 +497,14 @@ func (s *Service) Update(r *web.Request) *web.Response {
 	var categories Categories
 	switch strings.ToLower(strings.TrimSpace(input.Preset)) {
 	case "":
+		if input.Analytics == nil && input.Marketing == nil && input.Preferences == nil {
+			return web.Invalid("preset", "A consent choice is required.")
+		}
 		categories = Categories{
 			Necessary:   true,
-			Analytics:   input.Analytics,
-			Marketing:   input.Marketing,
-			Preferences: input.Preferences,
+			Analytics:   input.Analytics != nil && *input.Analytics,
+			Marketing:   input.Marketing != nil && *input.Marketing,
+			Preferences: input.Preferences != nil && *input.Preferences,
 		}
 	case "accept_all", "accept":
 		categories = AcceptAll()
@@ -493,14 +521,16 @@ func (s *Service) Update(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 
-	_ = event.Dispatch(r, ConsentUpdated{
+	if err := event.Dispatch(r, ConsentUpdated{
 		PolicyVersion: prior.PolicyVersion,
 		Categories:    categories,
 		Decided:       true,
 		GPCActive:     prior.GPCActive,
 		Country:       prior.Country,
 		UpdatedAt:     now,
-	})
+	}); err != nil {
+		return web.Fail(err)
+	}
 
 	nextState := ConsentState{
 		Decided:        true,
@@ -532,14 +562,16 @@ func (s *Service) Destroy(r *web.Request) *web.Response {
 	now := s.nowUnix()
 	prior := s.Evaluate(r)
 
-	_ = event.Dispatch(r, ConsentUpdated{
+	if err := event.Dispatch(r, ConsentUpdated{
 		PolicyVersion: prior.PolicyVersion,
 		Categories:    NecessaryOnly(),
 		Decided:       false,
 		GPCActive:     prior.GPCActive,
 		Country:       prior.Country,
 		UpdatedAt:     now,
-	})
+	}); err != nil {
+		return web.Fail(err)
+	}
 
 	removal := s.removalCookieFor(r)
 	if r.Header.Get("X-Inertia") != "" {

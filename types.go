@@ -80,10 +80,10 @@ type ConsentState struct {
 // Consent is an ergonomic alias for ConsentState.
 type Consent = ConsentState
 
-func (s ConsentState) Allows(cat Category) bool  { return s.Categories.Allows(cat) }
-func (s ConsentState) AllowsAnalytics() bool     { return s.Categories.Analytics }
-func (s ConsentState) AllowsMarketing() bool     { return s.Categories.Marketing }
-func (s ConsentState) AllowsPreferences() bool   { return s.Categories.Preferences }
+func (s ConsentState) Allows(cat Category) bool { return s.Categories.Allows(cat) }
+func (s ConsentState) AllowsAnalytics() bool    { return s.Categories.Analytics }
+func (s ConsentState) AllowsMarketing() bool    { return s.Categories.Marketing }
+func (s ConsentState) AllowsPreferences() bool  { return s.Categories.Preferences }
 
 // ConsentUpdated is dispatched via go.laravel.com/event whenever a visitor updates or clears consent.
 type ConsentUpdated struct {

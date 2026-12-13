@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -362,5 +365,261 @@ func TestSecurityAuditRegressions(t *testing.T) {
 		if st.BannerRequired || !st.AllowsAnalytics() {
 			t.Fatalf("assigned non-EU country %q should allow in eu_only mode: %+v", code, st)
 		}
+	}
+}
+
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+
+func TestUpdateValidationBodyLimitAndEventErrors(t *testing.T) {
+	t.Parallel()
+
+	var listenerErr atomic.Value
+	var dispatched atomic.Int32
+
+	app := newTestApp(t, map[string]string{
+		"COOKIE_CONSENT_POLICY_VERSION": "2026-01",
+	}, laravel.Options{
+		Packages: []laravel.Package{cookieconsent.New()},
+		Listeners: []laravel.Listener{
+			laravel.Listen(func(_ context.Context, _ cookieconsent.ConsentUpdated) error {
+				dispatched.Add(1)
+				if v := listenerErr.Load(); v != nil {
+					if err, ok := v.(error); ok && err != nil {
+						return err
+					}
+				}
+				return nil
+			}),
+		},
+	})
+
+	srv := httptest.NewServer(app)
+	defer srv.Close()
+
+	postJSON := func(body string) *http.Response {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/consent", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /consent: %v", err)
+		}
+		return resp
+	}
+
+	// 1. Missing consent choices (null, {}, unrecognized fields) must return 422 with no event or cookie.
+	for _, body := range []string{`null`, `{}`, `{"unknown":true}`} {
+		resp := postJSON(body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnprocessableEntity {
+			t.Fatalf("body %s: status=%d, want 422", body, resp.StatusCode)
+		}
+		for _, c := range resp.Cookies() {
+			if c.Name == cookieconsent.DefaultCookieName {
+				t.Fatalf("body %s must not set consent cookie", body)
+			}
+		}
+	}
+	if dispatched.Load() != 0 {
+		t.Fatalf("expected 0 events for rejected payloads, got %d", dispatched.Load())
+	}
+
+	// 2. Explicit {"analytics":false} is accepted as a valid decision.
+	respFalse := postJSON(`{"analytics":false}`)
+	var stateFalse cookieconsent.ConsentState
+	_ = json.NewDecoder(respFalse.Body).Decode(&stateFalse)
+	respFalse.Body.Close()
+	if respFalse.StatusCode != http.StatusOK || !stateFalse.Decided || stateFalse.AllowsAnalytics() || !stateFalse.Allows(cookieconsent.CategoryNecessary) {
+		t.Fatalf("explicit false failed: status=%d state=%+v", respFalse.StatusCode, stateFalse)
+	}
+	if dispatched.Load() != 1 {
+		t.Fatalf("expected 1 event after explicit false, got %d", dispatched.Load())
+	}
+
+	// 3. Body size boundary: exact 8192 bytes succeeds, 8193 bytes returns 413 without event or cookie.
+	prefix := `{"analytics":true}`
+	exact8192 := prefix + strings.Repeat(" ", 8192-len(prefix))
+	resp8192 := postJSON(exact8192)
+	resp8192.Body.Close()
+	if resp8192.StatusCode != http.StatusOK {
+		t.Fatalf("exact 8192 bytes: status=%d, want 200", resp8192.StatusCode)
+	}
+
+	over8193 := prefix + strings.Repeat(" ", 8193-len(prefix))
+	resp8193 := postJSON(over8193)
+	resp8193.Body.Close()
+	if resp8193.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("8193 bytes: status=%d, want 413", resp8193.StatusCode)
+	}
+	for _, c := range resp8193.Cookies() {
+		if c.Name == cookieconsent.DefaultCookieName {
+			t.Fatalf("oversized body must not set consent cookie")
+		}
+	}
+
+	// Non-EOF read error returns 422 cleanly.
+	svc, err := cookieconsent.NewService(cookieconsent.DefaultConfig())
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	errReq := httptest.NewRequest(http.MethodPost, "/consent", io.NopCloser(errReader{err: errors.New("boom")}))
+	if resp := svc.Update(web.NewRequest(errReq)); resp.Status != http.StatusUnprocessableEntity {
+		t.Fatalf("read error status=%d, want 422", resp.Status)
+	}
+
+	// 4. Listener errors propagate on both POST and DELETE without setting/clearing cookie.
+	sentinel := errors.New("audit store unavailable")
+	listenerErr.Store(sentinel)
+
+	failPost := postJSON(`{"preset":"accept_all"}`)
+	failPost.Body.Close()
+	if failPost.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("POST with failing listener status=%d, want 500", failPost.StatusCode)
+	}
+	for _, c := range failPost.Cookies() {
+		if c.Name == cookieconsent.DefaultCookieName {
+			t.Fatalf("failed POST must not set consent cookie")
+		}
+	}
+
+	delReq, _ := http.NewRequest(http.MethodDelete, srv.URL+"/consent", nil)
+	delReq.Header.Set("Accept", "application/json")
+	delReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	failDel, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatalf("DELETE /consent: %v", err)
+	}
+	failDel.Body.Close()
+	if failDel.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("DELETE with failing listener status=%d, want 500", failDel.StatusCode)
+	}
+	for _, c := range failDel.Cookies() {
+		if c.Name == cookieconsent.DefaultCookieName {
+			t.Fatalf("failed DELETE must not emit removal cookie")
+		}
+	}
+}
+
+func TestConfigPointerIsolationDisabledEndpointsContextFallbackAndPolicyVersionBump(t *testing.T) {
+	t.Parallel()
+
+	// 1. Config.CookieSecure pointer isolation across init, Config(), and concurrent goroutines.
+	sec := true
+	cfg := cookieconsent.DefaultConfig()
+	cfg.CookieSecure = &sec
+	svc, err := cookieconsent.NewService(cfg)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	sec = false // Mutating caller's original bool must not affect service.
+	if snap := svc.Config(); snap.CookieSecure == nil || !*snap.CookieSecure {
+		t.Fatalf("caller mutation leaked into Service config: %+v", snap.CookieSecure)
+	}
+	snap1 := svc.Config()
+	*snap1.CookieSecure = false // Mutating returned snapshot must not affect service.
+	if snap2 := svc.Config(); snap2.CookieSecure == nil || !*snap2.CookieSecure {
+		t.Fatalf("snapshot mutation leaked into Service config: %+v", snap2.CookieSecure)
+	}
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				s := svc.Config()
+				if s.CookieSecure == nil || !*s.CookieSecure {
+					t.Errorf("unexpected CookieSecure in concurrent read")
+				}
+				*s.CookieSecure = false
+				_, _ = svc.BuildCookie(nil, cookieconsent.NecessaryOnly(), 1_760_000_000)
+			}
+		}()
+	}
+	wg.Wait()
+
+	// 2. Disabled service returns 404 on GET, POST, and DELETE /consent.
+	var disabledEvents atomic.Int32
+	disabledApp := newTestApp(t, map[string]string{
+		"COOKIE_CONSENT_ENABLED": "false",
+	}, laravel.Options{
+		Packages: []laravel.Package{cookieconsent.New()},
+		Listeners: []laravel.Listener{
+			laravel.Listen(func(_ context.Context, _ cookieconsent.ConsentUpdated) error {
+				disabledEvents.Add(1)
+				return nil
+			}),
+		},
+	})
+	disabledSrv := httptest.NewServer(disabledApp)
+	defer disabledSrv.Close()
+
+	for _, tc := range []struct {
+		method string
+		body   string
+	}{
+		{http.MethodGet, ""},
+		{http.MethodPost, `{"preset":"accept_all"}`},
+		{http.MethodDelete, ""},
+	} {
+		req, _ := http.NewRequest(tc.method, disabledSrv.URL+"/consent", strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s /consent: %v", tc.method, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("disabled %s /consent status=%d, want 404", tc.method, resp.StatusCode)
+		}
+	}
+	if disabledEvents.Load() != 0 {
+		t.Fatalf("disabled service dispatched %d events", disabledEvents.Load())
+	}
+
+	// 3. StateFromContext returns consistent fail-closed fallback when absent.
+	st, ok := cookieconsent.StateFromContext(context.Background())
+	if ok || st.Decided || !st.BannerRequired || st.Categories != cookieconsent.NecessaryOnly() || !st.Allows(cookieconsent.CategoryNecessary) || st.AllowsAnalytics() {
+		t.Fatalf("unexpected StateFromContext fallback: (%+v, %v)", st, ok)
+	}
+
+	// 4. Policy version bump invalidates prior consent cookie while original service still accepts it.
+	cfgV1 := cookieconsent.DefaultConfig()
+	cfgV1.PolicyVersion = "2026-01"
+	cfgV1.SigningSecret = "shared-secret"
+	svcV1, err := cookieconsent.NewService(cfgV1)
+	if err != nil {
+		t.Fatalf("NewService v1: %v", err)
+	}
+
+	cfgV2 := cfgV1
+	cfgV2.PolicyVersion = "2026-06"
+	svcV2, err := cookieconsent.NewService(cfgV2)
+	if err != nil {
+		t.Fatalf("NewService v2: %v", err)
+	}
+
+	cV1, err := svcV1.BuildCookie(nil, cookieconsent.AcceptAll(), 1_760_000_000)
+	if err != nil {
+		t.Fatalf("BuildCookie v1: %v", err)
+	}
+
+	reqV1 := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqV1.AddCookie(cV1)
+	evalV1 := svcV1.Evaluate(web.NewRequest(reqV1))
+	if !evalV1.Decided || evalV1.BannerRequired || !evalV1.AllowsAnalytics() || evalV1.PolicyVersion != "2026-01" {
+		t.Fatalf("v1 should recognize its own cookie: %+v", evalV1)
+	}
+
+	reqV2 := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqV2.AddCookie(cV1)
+	evalV2 := svcV2.Evaluate(web.NewRequest(reqV2))
+	if evalV2.Decided || !evalV2.BannerRequired || evalV2.DecidedAt != nil || evalV2.Categories != cookieconsent.NecessaryOnly() || evalV2.PolicyVersion != "2026-06" {
+		t.Fatalf("v2 should invalidate v1 cookie: %+v", evalV2)
 	}
 }
